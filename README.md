@@ -1,5 +1,13 @@
 # pathdoctor
 
+<!-- downloads:start -->
+## ⬇️ التحميل | Download
+
+- [pathdoctor-0.1.0.tar.gz](https://github.com/owlsfiles-ai/pathdoctor/releases/download/v0.1.0/pathdoctor-0.1.0.tar.gz)
+- [صفحة الإصدارات | All releases](https://github.com/owlsfiles-ai/pathdoctor/releases)
+<!-- downloads:end -->
+
+
 **Why does my shell run THAT program? Read-only PATH triage.**
 
 AI-generated, human-reviewed. Alpha (0.1.0). MIT.
