@@ -98,6 +98,28 @@ class AuditTest(unittest.TestCase):
         r = pathdoctor.redact({"x": home + "/bin"}, home)
         self.assertEqual(r["x"], "~/bin")
 
+    def test_share_redact_respects_boundary(self):
+        r = pathdoctor.redact({"x": "/home/user2/bin", "y": "/home/user"},
+                              "/home/user")
+        self.assertEqual(r["x"], "/home/user2/bin")
+        self.assertEqual(r["y"], "~")
+
+    def test_literal_dollar_dir_is_used_not_dead(self):
+        d = os.path.join(self.tmp.name, "$tools", "bin")
+        os.makedirs(d)
+        make_exe(d, "foo")
+        r = pathdoctor.audit(d)
+        codes = {f["code"] for f in r["findings"]}
+        self.assertIn("literal-dollar-dir", codes)
+        self.assertNotIn("unexpanded-variable", codes)
+        self.assertEqual(r["executables_seen"], 1)
+
+    def test_unset_path_not_empty(self):
+        import unittest.mock as mock
+        with mock.patch.dict(os.environ, {}, clear=True):
+            rc = pathdoctor.main(["--json"])
+        self.assertIn(rc, (0, 1))  # defpath audited, no crash
+
     def test_main_exit_codes(self):
         self.assertEqual(pathdoctor.main(["--path", self.a]), 0)
         self.assertEqual(pathdoctor.main(["--path", ""]), 1)

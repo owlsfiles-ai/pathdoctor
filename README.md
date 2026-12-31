@@ -10,7 +10,7 @@
 
 **Why does my shell run THAT program? Read-only PATH triage.**
 
-AI-generated, human-reviewed. Alpha (0.1.0). MIT.
+AI-generated, human-reviewed. Alpha (0.1.1). MIT.
 
 Linux-first. It never executes anything found on `PATH`, never writes,
 never needs sudo. One stdlib-only Python file.
@@ -57,5 +57,9 @@ pathdoctor is that narrow combination, nothing more.
 ## Tests
 
 ```bash
-python3 -m unittest -v   # 12 tests
+python3 -m unittest -v   # 15 tests
 ```
+
+## Changelog
+
+- 0.1.1: `--share` redaction respects path boundaries (/home/user2 no longer becomes ~2); an existing directory with a literal `$`/`~` in its name is reported as used, not dead; unset PATH is distinguished from empty PATH; unlistable (+x without +r) and truncated directory scans are reported instead of silently skipped.

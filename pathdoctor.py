@@ -14,7 +14,7 @@ import os
 import stat
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 MAX_SCAN_PER_DIR = 20000
 
 
@@ -42,15 +42,26 @@ def audit(path_value, home=None):
                 "happen to be; use an absolute path")
             continue
         if entry.startswith("~"):
-            add("error", "unexpanded-tilde", entry,
-                "shell did not expand ~ (quoted PATH assignment?); "
-                "this entry never matches a real directory")
+            if os.path.isdir(entry):
+                add("warn", "literal-tilde-dir", entry,
+                    "a directory literally named like this exists "
+                    "relative to cwd, so it resolves — but it looks "
+                    "like an unexpanded ~ (quoted PATH assignment?)")
+            else:
+                add("error", "unexpanded-tilde", entry,
+                    "shell did not expand ~ (quoted PATH assignment?); "
+                    "this entry never matches a real directory")
             continue
-        if "$" in entry:
+        if "$" in entry and not os.path.isdir(entry):
             add("error", "unexpanded-variable", entry,
                 "contains a literal $ variable; the shell never expanded "
                 "it, so this entry is dead")
             continue
+        if "$" in entry:
+            add("warn", "literal-dollar-dir", entry,
+                "directory with a literal $ in its name exists and is "
+                "used as-is; if you meant a variable, the shell never "
+                "expanded it")
         if not os.path.isabs(entry):
             add("error", "relative-entry", entry,
                 "not an absolute path; resolution depends on cwd")
@@ -113,8 +124,19 @@ def audit(path_value, home=None):
                     names.append(de)
                     if len(names) > MAX_SCAN_PER_DIR:
                         break
-        except OSError:
+        except OSError as exc:
+            findings.append({"severity": "warn", "code": "unenumerable",
+                             "entry": entry,
+                             "detail": "cannot list this directory (%s); "
+                             "it may still resolve known command names "
+                             "(+x without +r), so shadowing from it is "
+                             "unknown" % exc.strerror})
             continue
+        if len(names) > MAX_SCAN_PER_DIR:
+            findings.append({"severity": "warn", "code": "scan-truncated",
+                             "entry": entry,
+                             "detail": "more than %d entries; shadowing "
+                             "analysis truncated" % MAX_SCAN_PER_DIR})
         for de in names:
             try:
                 if not de.is_file(follow_symlinks=True):
@@ -160,10 +182,22 @@ def which(name, path_value):
 
 
 def redact(obj, home):
-    text = json.dumps(obj, ensure_ascii=False)
-    if home and home != "/":
-        text = text.replace(home, "~")
-    return json.loads(text)
+    """Replace the home path only at a path boundary: /home/user2 must
+    not become ~2 when home is /home/user."""
+    if not home or home == "/":
+        return obj
+    home = home.rstrip("/")
+    if isinstance(obj, str):
+        if obj == home:
+            return "~"
+        if obj.startswith(home + "/"):
+            return "~" + obj[len(home):]
+        return obj
+    if isinstance(obj, dict):
+        return {k: redact(v, home) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact(v, home) for v in obj]
+    return obj
 
 
 def main(argv=None):
@@ -184,8 +218,9 @@ def main(argv=None):
                     version=f"pathdoctor {VERSION}")
     args = ap.parse_args(argv)
 
+    path_unset = args.path is None and "PATH" not in os.environ
     path_value = args.path if args.path is not None \
-        else os.environ.get("PATH", "")
+        else os.environ.get("PATH", os.defpath)
     home = os.path.expanduser("~")
 
     if args.which:
@@ -205,6 +240,12 @@ def main(argv=None):
         return 0 if result.get("winner") or result.get("executable") else 1
 
     result = audit(path_value, home)
+    if path_unset:
+        result["findings"].insert(0, {
+            "severity": "warn", "code": "path-unset", "entry": "",
+            "detail": "PATH is unset (not empty): shells and execvp "
+            "fall back to a default search path; auditing that "
+            "default (%s)" % os.defpath})
     if args.share:
         result = redact(result, home)
     errors = [f for f in result["findings"] if f["severity"] == "error"]
