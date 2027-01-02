@@ -11,11 +11,35 @@ executable names shadowed by an earlier directory.
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 MAX_SCAN_PER_DIR = 20000
+MAX_SCAN_TOTAL = 200000
+
+def _safe(text):
+    """Escape control/bidi/surrogate chars for terminal display."""
+    out = []
+    for ch in str(text):
+        o = ord(ch)
+        if 0xD800 <= o <= 0xDFFF:
+            out.append("\\ufffd")
+        elif o < 0x20 or o == 0x7f or o in (0x202a,0x202b,0x202c,0x202d,0x202e,0x2066,0x2067,0x2068,0x2069):
+            out.append("\\u%04x" % o)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+def _jsonable(obj):
+    if isinstance(obj, str):
+        return "".join("\ufffd" if 0xD800 <= ord(c) <= 0xDFFF else c for c in obj)
+    if isinstance(obj, dict):
+        return {_jsonable(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_jsonable(v) for v in obj]
+    return obj
 
 
 def audit(path_value, home=None):
@@ -30,16 +54,29 @@ def audit(path_value, home=None):
         findings.append({"severity": sev, "code": code,
                          "entry": entry, "detail": detail})
 
+    usable_real = set()
+    def maybe_scan(i, entry, fs_path):
+        try:
+            if os.path.isdir(fs_path) and os.access(fs_path, os.X_OK):
+                real = os.path.realpath(fs_path)
+                if real not in usable_real:
+                    usable_real.add(real)
+                    usable.append((i, entry, fs_path))
+        except OSError:
+            pass
+
     for i, entry in enumerate(entries):
         if entry == "":
             add("error", "empty-entry", entry,
                 "empty entry means current directory is searched "
                 "(any folder you cd into can hijack commands)")
+            maybe_scan(i, entry, ".")
             continue
         if entry == "." or entry.startswith("./") or entry.startswith("../"):
             add("error", "relative-entry", entry,
                 "relative entry: commands resolve against wherever you "
                 "happen to be; use an absolute path")
+            maybe_scan(i, entry, entry)
             continue
         if entry.startswith("~"):
             if os.path.isdir(entry):
@@ -47,6 +84,7 @@ def audit(path_value, home=None):
                     "a directory literally named like this exists "
                     "relative to cwd, so it resolves — but it looks "
                     "like an unexpanded ~ (quoted PATH assignment?)")
+                maybe_scan(i, entry, entry)
             else:
                 add("error", "unexpanded-tilde", entry,
                     "shell did not expand ~ (quoted PATH assignment?); "
@@ -65,6 +103,7 @@ def audit(path_value, home=None):
         if not os.path.isabs(entry):
             add("error", "relative-entry", entry,
                 "not an absolute path; resolution depends on cwd")
+            maybe_scan(i, entry, entry)
             continue
         if entry in seen:
             add("warn", "duplicate", entry,
@@ -102,23 +141,43 @@ def audit(path_value, home=None):
             add("error", "world-writable", entry,
                 "any local user can drop a program here and it may run "
                 "as you; remove o+w or drop the entry")
-        elif mode & stat.S_IWGRP and st.st_uid != os.getuid():
-            # Own group-writable dir is the common umask-002 case; only
-            # flag when someone else owns it and their group can write.
+        elif mode & stat.S_IWGRP and (st.st_uid != os.geteuid()
+                                      or st.st_gid != os.getgid()):
             add("warn", "group-writable", entry,
-                "owned by another user and group-writable: group members "
-                "can drop programs here; check the group is one you trust")
+                "group-writable by a group that is not your primary "
+                "group (or owned by another user): group members can "
+                "drop programs here; check the group is one you trust")
+        if st.st_uid not in (0, os.geteuid()):
+            add("error" if os.geteuid() == 0 else "warn", "other-owned",
+                entry, "owned by uid %d, not you or root: its owner can "
+                "replace the programs you run from here" % st.st_uid)
+        parent = os.path.dirname(os.path.abspath(entry))
+        while True:
+            try:
+                pst = os.lstat(parent)
+            except OSError:
+                break
+            if pst.st_mode & stat.S_IWOTH and not pst.st_mode & stat.S_ISVTX:
+                add("error", "writable-ancestor", entry,
+                    "ancestor %s is world-writable without the sticky "
+                    "bit: a local user can replace this PATH entry" % parent)
+                break
+            if parent == os.path.dirname(parent):
+                break
+            parent = os.path.dirname(parent)
         # Scan each real directory once: usrmerge symlinks (/bin ->
         # /usr/bin) otherwise flood the report with fake shadowing.
-        if real not in [os.path.realpath(e) for _, e in usable]:
-            usable.append((i, entry))
+        if real not in usable_real:
+            usable_real.add(real)
+            usable.append((i, entry, entry))
 
     # Shadowing: same executable name in more than one usable dir.
     first_seen = {}   # name -> (index, entry)
     shadowed = {}     # name -> list of (index, entry)
-    for i, entry in usable:
+    scanned_total = 0
+    for i, entry, fs_path in usable:
         try:
-            with os.scandir(entry) as it:
+            with os.scandir(fs_path) as it:
                 names = []
                 for de in it:
                     names.append(de)
@@ -161,11 +220,14 @@ def audit(path_value, home=None):
 
 def which(name, path_value):
     """Explain resolution of one command name along PATH (no execution)."""
+    if not name:
+        return {"name": name, "note": "empty command name",
+                "exists": False, "executable": False}
     if "/" in name:
         return {"name": name, "note": "contains /: shell uses it as a "
                 "path directly, PATH is not consulted",
                 "exists": os.path.isfile(name),
-                "executable": os.access(name, os.X_OK)}
+                "executable": os.path.isfile(name) and os.access(name, os.X_OK)}
     hits = []
     seen_real = set()
     for i, entry in enumerate(path_value.split(os.pathsep)):
@@ -188,13 +250,15 @@ def redact(obj, home):
         return obj
     home = home.rstrip("/")
     if isinstance(obj, str):
-        if obj == home:
-            return "~"
-        if obj.startswith(home + "/"):
-            return "~" + obj[len(home):]
-        return obj
+        # Every boundary occurrence, including inside detail sentences
+        # and //home or /home/./ spellings; /home/user2 stays intact.
+        pat = re.compile(r"(?<![A-Za-z0-9_.-])/{1,2}" +
+                         re.escape(home.lstrip("/")).replace(
+                             "/", r"/(?:\./)?") +
+                         r"(?=/|$|[^A-Za-z0-9_.-])")
+        return pat.sub("~", obj)
     if isinstance(obj, dict):
-        return {k: redact(v, home) for k, v in obj.items()}
+        return {redact(k, home): redact(v, home) for k, v in obj.items()}
     if isinstance(obj, list):
         return [redact(v, home) for v in obj]
     return obj
@@ -213,7 +277,8 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--share", action="store_true",
                     help="redact your home directory, safe to paste")
-    ap.add_argument("--max-shadows", type=int, default=25)
+    ap.add_argument("--max-shadows", type=int, default=25,
+                    choices=range(0, 100000), metavar="N")
     ap.add_argument("--version", action="version",
                     version=f"pathdoctor {VERSION}")
     args = ap.parse_args(argv)
@@ -223,20 +288,20 @@ def main(argv=None):
         else os.environ.get("PATH", os.defpath)
     home = os.path.expanduser("~")
 
-    if args.which:
+    if args.which is not None:
         result = which(args.which, path_value)
         if args.share:
             result = redact(result, home)
         if args.json:
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            print(json.dumps(_jsonable(result), ensure_ascii=False, indent=2))
         elif "note" in result:
-            print(f"{result['name']}: {result['note']}")
+            print(f"{_safe(result['name'])}: {_safe(result['note'])}")
         elif result["winner"]:
-            print(f"{result['name']} -> {result['winner']}")
+            print(f"{_safe(result['name'])} -> {_safe(result['winner'])}")
             for h in result["all"][1:]:
-                print(f"  shadows {h['path']} (position {h['position']})")
+                print(f"  shadows {_safe(h['path'])} (position {h['position']})")
         else:
-            print(f"{result['name']}: not found on PATH")
+            print(f"{_safe(result['name'])}: not found on PATH")
         return 0 if result.get("winner") or result.get("executable") else 1
 
     result = audit(path_value, home)
@@ -251,7 +316,7 @@ def main(argv=None):
     errors = [f for f in result["findings"] if f["severity"] == "error"]
 
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(_jsonable(result), ensure_ascii=False, indent=2))
     else:
         print(f"PATH: {len(result['entries'])} entries, "
               f"{result['executables_seen']} executables reachable")

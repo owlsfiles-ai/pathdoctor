@@ -129,3 +129,54 @@ class AuditTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Regression012(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.a = os.path.join(self.tmp.name, "a")
+        self.b = os.path.join(self.tmp.name, "b")
+        os.makedirs(self.a); os.makedirs(self.b)
+    def tearDown(self):
+        for root, dirs, _ in os.walk(self.tmp.name):
+            for d in dirs:
+                os.chmod(os.path.join(root, d), 0o755)
+        self.tmp.cleanup()
+    def codes(self, path):
+        return [f["code"] for f in pathdoctor.audit(path)["findings"]]
+    def test_share_redacts_inside_detail(self):
+        link = os.path.join(self.tmp.name, "link")
+        os.symlink(self.a, link)
+        r = pathdoctor.audit(os.pathsep.join([self.a, link]))
+        red = pathdoctor.redact(r, self.tmp.name)
+        self.assertNotIn(self.tmp.name, str(red))
+        self.assertEqual(pathdoctor.redact({"x": "/home/user2/bin"},
+                                           "/home/user")["x"],
+                         "/home/user2/bin")
+    def test_relative_entry_shadow_scanned(self):
+        make_exe(self.b, "foo")
+        cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        try:
+            make_exe(self.tmp.name, "foo")
+            r = pathdoctor.audit(os.pathsep.join([".", self.b]))
+        finally:
+            os.chdir(cwd)
+        self.assertIn("relative-entry",
+                      [f["code"] for f in r["findings"]])
+        self.assertTrue(any(s["name"] == "foo" for s in r["shadows"]))
+    def test_writable_ancestor(self):
+        parent = os.path.join(self.tmp.name, "open")
+        child = os.path.join(parent, "bin")
+        os.makedirs(child)
+        os.chmod(parent, 0o777)
+        self.assertIn("writable-ancestor", self.codes(child))
+        os.chmod(parent, 0o755)
+    def test_which_directory_and_empty(self):
+        self.assertFalse(pathdoctor.which(self.a, self.a)["executable"])
+        self.assertFalse(pathdoctor.which("", self.a)["executable"])
+        self.assertEqual(pathdoctor.main(["--path", self.a,
+                                          "--which", ""]), 1)
+    def test_safe_escapes_control(self):
+        self.assertNotIn("\x1b", pathdoctor._safe("a\x1b[2Jb\nc"))
+        self.assertNotIn("\n", pathdoctor._safe("a\nb"))
